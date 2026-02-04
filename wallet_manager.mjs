@@ -10,7 +10,7 @@ async function check_encrypt_decrypt(plaintext, password) {
     try {
         const enc = await encrypt_text(plaintext, password);
         const dec = await decrypt_text(enc.encrypted_text, password, Buffer.from(enc.salt, 'base64'));
-        console.log({ enc, dec, ok: dec === plaintext });
+        console.log(JSON.stringify({ enc, dec, ok: dec === plaintext }));
     } catch (error) {
         console.error('Error during encrypt/decrypt check:', error);
         process.exit(1);
@@ -115,6 +115,78 @@ export async function decrypt_mnemonic(encrypted_mnemonic) {
     })
 }
 
+export async function decrypt_private_key_rust(encrypted_key_b64, password) {
+    const parts = encrypted_key_b64.split('.');
+    if (parts.length !== 2) {
+        throw new Error('Invalid encrypted key format. Expected "<nonce_b64>.<ciphertext_b64>"');
+    }
+
+    const nonce = Buffer.from(parts[0], 'base64');
+    if (nonce.length !== 12) {
+        throw new Error('Invalid nonce length. Expected 12 bytes for AES-256-GCM.');
+    }
+
+    const ciphertextAndTag = Buffer.from(parts[1], 'base64');
+    if (ciphertextAndTag.length < 16) {
+        throw new Error('Invalid ciphertext. Too short to contain GCM auth tag.');
+    }
+
+    const authTag = ciphertextAndTag.slice(ciphertextAndTag.length - 16);
+    const ciphertext = ciphertextAndTag.slice(0, ciphertextAndTag.length - 16);
+
+    const key = crypto.createHash('sha3-256').update(Buffer.from(password, 'utf8')).digest();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+    decipher.setAuthTag(authTag);
+
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return plaintext.toString('utf8');
+}
+
+function looks_like_mnemonic(value) {
+    if (typeof value !== 'string') return false;
+    const words = value.trim().split(/\s+/).filter(Boolean);
+    return words.length >= 12 && words.length <= 24;
+}
+
+function normalize_private_key(value) {
+    let normalizedKey = value.trim();
+    if (!normalizedKey.startsWith('0x')) {
+        normalizedKey = '0x' + normalizedKey;
+    }
+    return normalizedKey;
+}
+
+function looks_like_private_key(value) {
+    if (typeof value !== 'string') return false;
+    const normalizedKey = normalize_private_key(value);
+    const re = /^0x[0-9a-fA-F]{64}$/;
+    return re.test(normalizedKey);
+}
+
+function parse_encrypted_json(input) {
+    const parsed = JSON.parse(input);
+    if (parsed && typeof parsed === 'object' && parsed.encryptedSeedPhrase && typeof parsed.encryptedSeedPhrase === 'object') {
+        return { kind: 'legacy-mnemonic', payload: parsed.encryptedSeedPhrase };
+    }
+    if (parsed && typeof parsed === 'object' && typeof parsed.salt === 'string' && typeof parsed.encrypted_text === 'string') {
+        return { kind: 'legacy-secret', payload: parsed };
+    }
+    throw new Error('Unsupported JSON format. Expected {salt, encrypted_text} or make-hdwallet output containing {encryptedSeedPhrase:{salt, encrypted_text}}');
+}
+
+async function derive_address_from_decrypted_secret(secret) {
+    const trimmed = secret.trim();
+    if (looks_like_private_key(trimmed)) {
+        const wallet = new ethers.Wallet(normalize_private_key(trimmed));
+        return wallet.address;
+    }
+    if (looks_like_mnemonic(trimmed)) {
+        const wallet = ethers.Wallet.fromMnemonic(trimmed);
+        return wallet.address;
+    }
+    throw new Error('Decrypted secret is neither a valid private key nor a mnemonic.');
+}
+
 /**
  * Decrypt an encrypted private key with password prompt
  * @param {Object} encrypted_private_key - Object with salt and encrypted_text properties
@@ -193,7 +265,7 @@ const commands = {
                 const walletDetails = await make_hd_wallet(password1, parsedK);
 
                 if (walletDetails) {
-                    console.log(walletDetails);
+                    console.log(JSON.stringify(walletDetails));
                 }
             });
         });
@@ -228,7 +300,7 @@ const commands = {
 
                     try {
                         const enc_text = await encrypt_text(plaintext.trim(), password1);
-                        console.log(enc_text);
+                        console.log(JSON.stringify(enc_text));
                     } catch (error) {
                         console.error('Error encrypting text:', error);
                     }
@@ -333,6 +405,80 @@ const commands = {
 
         check_encrypt_decrypt(plaintext, password);
     },
+
+    'rust-enc-private-key-address': async ({ encryptedKey }) => {
+        if (!encryptedKey || !encryptedKey.trim()) {
+            console.error('Encrypted key argument is required.');
+            process.exit(1);
+        }
+
+        getPass({ prompt: 'Enter password for Rust-encrypted private key' }, async (err, password) => {
+            if (err) {
+                console.error('Error getting password:', err);
+                return;
+            }
+
+            try {
+                const privateKeyRaw = await decrypt_private_key_rust(encryptedKey.trim(), password);
+                let normalizedKey = privateKeyRaw.trim();
+                if (!normalizedKey.startsWith('0x')) {
+                    normalizedKey = '0x' + normalizedKey;
+                }
+
+                const wallet = new ethers.Wallet(normalizedKey);
+                console.log(JSON.stringify({ address: wallet.address }));
+            } catch (error) {
+                console.error('Error decrypting Rust-encrypted private key:', error);
+                process.exit(1);
+            }
+        });
+    },
+
+    'derive-address': async ({ encrypted, kind }) => {
+        if (!encrypted || !encrypted.trim()) {
+            console.error('Encrypted input argument is required.');
+            process.exit(1);
+        }
+
+        const trimmed = encrypted.trim();
+        getPass({ prompt: 'Enter password' }, async (err, password) => {
+            if (err) {
+                console.error('Error getting password:', err);
+                return;
+            }
+
+            try {
+                let decryptedSecret;
+
+                const resolvedKind = kind || (() => {
+                    if (trimmed.startsWith('{')) return 'json';
+                    if (trimmed.includes('.') && !trimmed.includes('{')) return 'rust-private-key';
+                    return 'json';
+                })();
+
+                if (resolvedKind === 'rust-private-key') {
+                    decryptedSecret = await decrypt_private_key_rust(trimmed, password);
+                } else {
+                    const { kind: jsonKind, payload } = parse_encrypted_json(trimmed);
+                    const secret = await decrypt_text(payload.encrypted_text, password, Buffer.from(payload.salt, 'base64'));
+
+                    if (kind === 'legacy-private-key') {
+                        decryptedSecret = secret;
+                    } else if (kind === 'legacy-mnemonic') {
+                        decryptedSecret = secret;
+                    } else {
+                        decryptedSecret = secret;
+                    }
+                }
+
+                const address = await derive_address_from_decrypted_secret(decryptedSecret);
+                console.log(JSON.stringify({ address }));
+            } catch (error) {
+                console.error('Error deriving address:', error);
+                process.exit(1);
+            }
+        });
+    },
 };
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
@@ -383,6 +529,34 @@ if (isMain) {
             'Run a quick encrypt/decrypt roundtrip check with sample data',
             (y) => y,
             () => commands['check-enc-dec']()
+        )
+        .command(
+            'rust-enc-private-key-address <encryptedKey>',
+            'Decrypt a Rust-encrypted private key (AES-256-GCM) and print the associated Ethereum address (without printing the private key)',
+            (y) => y
+                .positional('encryptedKey', {
+                    type: 'string',
+                    describe: 'Encrypted key in format "<nonce_b64>.<ciphertext_b64>"',
+                    demandOption: true,
+                }),
+            (args) => commands['rust-enc-private-key-address']({ encryptedKey: args.encryptedKey })
+        )
+        .command(
+            'derive-address <encrypted>',
+            'Derive the Ethereum address from an encrypted wallet (supports Rust AES-256-GCM private keys, legacy {salt,encrypted_text}, or make-hdwallet JSON output). Prints only the address as JSON.',
+            (y) => y
+                .positional('encrypted', {
+                    type: 'string',
+                    describe: 'Encrypted wallet data (either "<nonce_b64>.<ciphertext_b64>" or JSON)',
+                    demandOption: true,
+                })
+                .option('kind', {
+                    type: 'string',
+                    choices: ['auto', 'rust-private-key', 'legacy-private-key', 'legacy-mnemonic'],
+                    default: 'auto',
+                    describe: 'Override input type detection. auto tries to infer based on input format and decrypted content.',
+                }),
+            (args) => commands['derive-address']({ encrypted: args.encrypted, kind: args.kind === 'auto' ? null : args.kind })
         )
         .demandCommand(1, 'Please provide a command.')
         .strictCommands()
