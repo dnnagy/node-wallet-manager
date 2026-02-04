@@ -142,6 +142,38 @@ export async function decrypt_private_key_rust(encrypted_key_b64, password) {
     return plaintext.toString('utf8');
 }
 
+export async function encrypt_text_rust(plaintext, password) {
+    const key = crypto.createHash('sha3-256').update(Buffer.from(password, 'utf8')).digest();
+    const nonce = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+    const ciphertext = Buffer.concat([cipher.update(Buffer.from(plaintext, 'utf8')), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    const ciphertextAndTag = Buffer.concat([ciphertext, authTag]);
+    return `${nonce.toString('base64')}.${ciphertextAndTag.toString('base64')}`;
+}
+
+function prompt_password_twice(prompt1, prompt2) {
+    return new Promise((resolve, reject) => {
+        getPass({ prompt: prompt1 }, (err, password1) => {
+            if (err) {
+                reject(err);
+                return;
+            }
+            getPass({ prompt: prompt2 }, (err2, password2) => {
+                if (err2) {
+                    reject(err2);
+                    return;
+                }
+                if (password1 !== password2) {
+                    reject(new Error('Passwords do not match.'));
+                    return;
+                }
+                resolve(password1);
+            });
+        });
+    });
+}
+
 function looks_like_mnemonic(value) {
     if (typeof value !== 'string') return false;
     const words = value.trim().split(/\s+/).filter(Boolean);
@@ -479,6 +511,130 @@ const commands = {
             }
         });
     },
+
+    'convert-rust-to-legacy': async ({ encryptedKey, reusePassword }) => {
+        if (!encryptedKey || !encryptedKey.trim()) {
+            console.error('Encrypted key argument is required.');
+            process.exit(1);
+        }
+
+        getPass({ prompt: 'Enter password for Rust-encrypted input' }, async (err, inPassword) => {
+            if (err) {
+                console.error('Error getting password:', err);
+                return;
+            }
+
+            try {
+                const secret = await decrypt_private_key_rust(encryptedKey.trim(), inPassword);
+                const outPassword = reusePassword ? inPassword : await prompt_password_twice('Enter password for legacy output', 'Enter password for legacy output again');
+                const legacy = await encrypt_text(secret, outPassword);
+                console.log(JSON.stringify({ salt: legacy.salt, encrypted_text: legacy.encrypted_text }));
+            } catch (error) {
+                console.error('Error converting Rust encrypted key to legacy format:', error);
+                process.exit(1);
+            }
+        });
+    },
+
+    'convert-legacy-to-rust': async ({ legacyJson, reusePassword }) => {
+        if (!legacyJson || !legacyJson.trim()) {
+            console.error('Legacy JSON argument is required.');
+            process.exit(1);
+        }
+
+        let payload;
+        try {
+            ({ payload } = parse_encrypted_json(legacyJson.trim()));
+        } catch (error) {
+            console.error('Invalid legacy JSON:', error);
+            process.exit(1);
+        }
+
+        getPass({ prompt: 'Enter password for legacy input' }, async (err, inPassword) => {
+            if (err) {
+                console.error('Error getting password:', err);
+                return;
+            }
+
+            try {
+                const secret = await decrypt_text(payload.encrypted_text, inPassword, Buffer.from(payload.salt, 'base64'));
+                const outPassword = reusePassword ? inPassword : await prompt_password_twice('Enter password for Rust output', 'Enter password for Rust output again');
+                const rust = await encrypt_text_rust(secret, outPassword);
+                console.log(JSON.stringify({ encryptedKey: rust }));
+            } catch (error) {
+                console.error('Error converting legacy encrypted secret to Rust format:', error);
+                process.exit(1);
+            }
+        });
+    },
+
+    'convert-format-roundtrip-test': async ({ input, kind }) => {
+        if (!input || !input.trim()) {
+            console.error('Input argument is required.');
+            process.exit(1);
+        }
+
+        const trimmed = input.trim();
+
+        if (kind === 'rust') {
+            getPass({ prompt: 'Enter password for Rust input' }, async (err, password) => {
+                if (err) {
+                    console.error('Error getting password:', err);
+                    return;
+                }
+
+                try {
+                    const secret = await decrypt_private_key_rust(trimmed, password);
+                    const legacy = await encrypt_text(secret, password);
+                    const secret2 = await decrypt_text(legacy.encrypted_text, password, Buffer.from(legacy.salt, 'base64'));
+                    const rust2 = await encrypt_text_rust(secret2, password);
+                    const secret3 = await decrypt_private_key_rust(rust2, password);
+
+                    console.log(JSON.stringify({
+                        ok: secret === secret2 && secret === secret3,
+                        rust_to_legacy_ok: secret === secret2,
+                        legacy_to_rust_ok: secret === secret3,
+                    }));
+                } catch (error) {
+                    console.error('Error during round-trip test:', error);
+                    process.exit(1);
+                }
+            });
+            return;
+        }
+
+        let payload;
+        try {
+            ({ payload } = parse_encrypted_json(trimmed));
+        } catch (error) {
+            console.error('Invalid legacy JSON:', error);
+            process.exit(1);
+        }
+
+        getPass({ prompt: 'Enter password for legacy input' }, async (err, password) => {
+            if (err) {
+                console.error('Error getting password:', err);
+                return;
+            }
+
+            try {
+                const secret = await decrypt_text(payload.encrypted_text, password, Buffer.from(payload.salt, 'base64'));
+                const rust = await encrypt_text_rust(secret, password);
+                const secret2 = await decrypt_private_key_rust(rust, password);
+                const legacy2 = await encrypt_text(secret2, password);
+                const secret3 = await decrypt_text(legacy2.encrypted_text, password, Buffer.from(legacy2.salt, 'base64'));
+
+                console.log(JSON.stringify({
+                    ok: secret === secret2 && secret === secret3,
+                    legacy_to_rust_ok: secret === secret2,
+                    rust_to_legacy_ok: secret === secret3,
+                }));
+            } catch (error) {
+                console.error('Error during round-trip test:', error);
+                process.exit(1);
+            }
+        });
+    },
 };
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
@@ -557,6 +713,55 @@ if (isMain) {
                     describe: 'Override input type detection. auto tries to infer based on input format and decrypted content.',
                 }),
             (args) => commands['derive-address']({ encrypted: args.encrypted, kind: args.kind === 'auto' ? null : args.kind })
+        )
+        .command(
+            'convert-rust-to-legacy <encryptedKey>',
+            'Convert Rust AES-256-GCM encrypted key ("<nonce_b64>.<ciphertext_b64>") into legacy JSON {salt, encrypted_text} by decrypting and re-encrypting (does not print plaintext).',
+            (y) => y
+                .positional('encryptedKey', {
+                    type: 'string',
+                    describe: 'Rust encrypted key in format "<nonce_b64>.<ciphertext_b64>"',
+                    demandOption: true,
+                })
+                .option('reuse-password', {
+                    type: 'boolean',
+                    default: false,
+                    describe: 'Reuse input password for output encryption (otherwise prompts for an output password twice).',
+                }),
+            (args) => commands['convert-rust-to-legacy']({ encryptedKey: args.encryptedKey, reusePassword: args['reuse-password'] })
+        )
+        .command(
+            'convert-legacy-to-rust <legacyJson>',
+            'Convert legacy JSON {salt, encrypted_text} (or make-hdwallet JSON) into Rust AES-256-GCM format by decrypting and re-encrypting (does not print plaintext).',
+            (y) => y
+                .positional('legacyJson', {
+                    type: 'string',
+                    describe: 'Legacy encrypted JSON ({salt, encrypted_text}) or make-hdwallet JSON output',
+                    demandOption: true,
+                })
+                .option('reuse-password', {
+                    type: 'boolean',
+                    default: false,
+                    describe: 'Reuse input password for output encryption (otherwise prompts for an output password twice).',
+                }),
+            (args) => commands['convert-legacy-to-rust']({ legacyJson: args.legacyJson, reusePassword: args['reuse-password'] })
+        )
+        .command(
+            'convert-format-roundtrip-test <input>',
+            'Round-trip integrity test for conversion both directions. Decrypts input and converts to the other format and back, comparing decrypted secrets; prints only JSON status flags.',
+            (y) => y
+                .positional('input', {
+                    type: 'string',
+                    describe: 'Rust encrypted key ("<nonce_b64>.<ciphertext_b64>") or legacy JSON',
+                    demandOption: true,
+                })
+                .option('kind', {
+                    type: 'string',
+                    choices: ['rust', 'legacy'],
+                    demandOption: true,
+                    describe: 'Specify whether the input is Rust format or legacy JSON',
+                }),
+            (args) => commands['convert-format-roundtrip-test']({ input: args.input, kind: args.kind })
         )
         .demandCommand(1, 'Please provide a command.')
         .strictCommands()
