@@ -22,6 +22,7 @@
   "license": "ISC",
   "dependencies": {
     "ethers": "^5.7.2",
-    "getpass": "^0.1.7"
+    "getpass": "^0.1.7",
+    "yargs": "^17.7.2"
   }
 }

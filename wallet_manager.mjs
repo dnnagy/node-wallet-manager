@@ -1,7 +1,21 @@
 import { getPass } from 'getpass';
 import ethers from 'ethers';
-import process, { argv } from 'process';
+import process from 'process';
 import crypto from 'crypto';
+import yargs from 'yargs/yargs';
+import { hideBin } from 'yargs/helpers';
+import { fileURLToPath } from 'url';
+
+async function check_encrypt_decrypt(plaintext, password) {
+    try {
+        const enc = await encrypt_text(plaintext, password);
+        const dec = await decrypt_text(enc.encrypted_text, password, Buffer.from(enc.salt, 'base64'));
+        console.log({ enc, dec, ok: dec === plaintext });
+    } catch (error) {
+        console.error('Error during encrypt/decrypt check:', error);
+        process.exit(1);
+    }
+}
 
 /**
  * Performs text encryption which yields similar resulust to running the following openSSL command:
@@ -17,7 +31,6 @@ export const encrypt_text = async (plaintext, pass, salt = null) => {
             if (!salt) {
                 salt = crypto.randomBytes(8); // 8 bytes salt
             }
-
             if (!Buffer.isBuffer(salt)) {
                 throw new Error('Salt must be a Buffer. Did you forget Buffer.from(salt, \'base64\') ?');
             }
@@ -157,10 +170,10 @@ export const make_hd_wallet = async (password, k = null) => {
 
 // Command functions
 const commands = {
-    'make-hdwallet': async () => {
-        const k = parseInt(argv[3]);
+    'make-hdwallet': async ({ k }) => {
+        const parsedK = typeof k === 'number' && Number.isFinite(k) ? k : null;
 
-        console.log("k=", k)
+        console.log("k=", parsedK)
 
         getPass({ prompt: 'Enter the password' }, (err, password1) => {
             if (err) {
@@ -177,7 +190,7 @@ const commands = {
                     return;
                 }
 
-                const walletDetails = await make_hd_wallet(password1, k);
+                const walletDetails = await make_hd_wallet(password1, parsedK);
 
                 if (walletDetails) {
                     console.log(walletDetails);
@@ -284,9 +297,8 @@ const commands = {
         });
     },
 
-    'decrypt-text': async () => {
-        const enc_text = argv[3];
-        const salt = argv[4];
+    'decrypt-text': async ({ encryptedText, salt }) => {
+        const enc_text = encryptedText;
 
         if (!enc_text) {
             console.error('Encrypted text argument is required.');
@@ -323,14 +335,58 @@ const commands = {
     },
 };
 
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 
-if (process.argv[1] && process.argv[1].includes("wallet_manager.mjs") && process.argv[2]) {
-    const command = argv[2];
-
-    if (commands[command]) {
-        commands[command]();
-    } else {
-        console.error('Invalid command. Available commands: make-hdwallet, encrypt-text, decrypt-text, encrypt-private-key');
-        process.exit(1);
-    }
+if (isMain) {
+    yargs(hideBin(process.argv))
+        .scriptName('wallet-manager')
+        .command(
+            'make-hdwallet [k]',
+            'Generate an HD wallet and return encrypted seed phrase (optionally also return the k-th derived address)',
+            (y) => y
+                .positional('k', {
+                    type: 'number',
+                    describe: 'Derivation index (0-based) for the k-th wallet address to include',
+                }),
+            (args) => commands['make-hdwallet']({ k: args.k })
+        )
+        .command(
+            'encrypt-text',
+            'Encrypt text (entered via hidden prompt) with a password (entered twice)',
+            (y) => y,
+            () => commands['encrypt-text']()
+        )
+        .command(
+            'decrypt-text <encryptedText> <salt>',
+            'Decrypt an encrypted text payload using a password prompt',
+            (y) => y
+                .positional('encryptedText', {
+                    type: 'string',
+                    describe: 'Base64 encrypted text',
+                    demandOption: true,
+                })
+                .positional('salt', {
+                    type: 'string',
+                    describe: 'Base64 salt used during encryption',
+                    demandOption: true,
+                }),
+            (args) => commands['decrypt-text']({ encryptedText: args.encryptedText, salt: args.salt })
+        )
+        .command(
+            'encrypt-private-key',
+            'Encrypt a private key (entered via hidden prompt) with a password (entered twice)',
+            (y) => y,
+            () => commands['encrypt-private-key']()
+        )
+        .command(
+            'check-enc-dec',
+            'Run a quick encrypt/decrypt roundtrip check with sample data',
+            (y) => y,
+            () => commands['check-enc-dec']()
+        )
+        .demandCommand(1, 'Please provide a command.')
+        .strictCommands()
+        .recommendCommands()
+        .help()
+        .parse();
 }
