@@ -1,0 +1,27 @@
+{
+  "name": "wallet-manager",
+  "version": "1.0.0",
+  "description": "Secure wallet management utilities with encrypted private key and mnemonic storage",
+  "main": "wallet_manager.mjs",
+  "type": "module",
+  "bin": {
+    "wallet-manager": "./wallet_manager.mjs"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "wallet",
+    "ethereum",
+    "encryption",
+    "private-key",
+    "mnemonic",
+    "hd-wallet"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "ethers": "^5.7.2",
+    "getpass": "^0.1.7"
+  }
+}
